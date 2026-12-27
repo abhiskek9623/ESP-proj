@@ -50,11 +50,18 @@ NON_PLACE_PHRASES = {
     "the evening",
     "evening",
     "the week",
+    "the weekend",
+    "weekend",
+    "this weekend",
+    "next weekend",
+    "the day after",
+    "day after",
     "my area",
     "my location",
     "here",
     "there",
 }
+TIME_PREFIX_PATTERN = re.compile(r"^\d{1,2}(?::\d{2})?\s*(?:am|pm)\b", re.IGNORECASE)
 
 WEATHER_CODES = {
     0: "clear sky",
@@ -177,7 +184,9 @@ class ChatService:
                 "LOCATION_NOT_FOUND",
                 "We could not find that place. Try a nearby city or add a region.",
             )
-        if len(results) != 1:
+
+        place = _pick_geocoding_match(results, location)
+        if place is None:
             raise ChatServiceError(
                 409,
                 "LOCATION_AMBIGUOUS",
@@ -185,7 +194,6 @@ class ChatService:
                 candidates=results,
             )
 
-        place: GeocodingResult = results[0]
         return ResolvedLocation(
             name=place.name,
             country=place.country,
@@ -197,18 +205,58 @@ class ChatService:
         )
 
 
+def _pick_geocoding_match(
+    results: list[GeocodingResult], location: LocationInput
+) -> GeocodingResult | None:
+    if len(results) == 1:
+        return results[0]
+
+    query_name = (location.place_name or "").strip().lower()
+    if not query_name:
+        return None
+
+    selected_country = (location.country or "").strip()
+    exact_matches = [
+        item
+        for item in results
+        if item.name.strip().lower() == query_name
+        and (
+            (selected_country and (item.country or "").strip().lower() == selected_country.lower())
+            or (not selected_country and (item.country_code or "").upper() == "IN")
+        )
+    ]
+    if len(exact_matches) == 1:
+        return exact_matches[0]
+    if len(exact_matches) > 1:
+        ranked = sorted(
+            exact_matches,
+            key=lambda item: item.population if item.population is not None else -1,
+            reverse=True,
+        )
+        top_pop = ranked[0].population or 0
+        next_pop = ranked[1].population or 0
+        if top_pop > 0 and (next_pop == 0 or top_pop >= 5 * next_pop):
+            return ranked[0]
+    return None
+
+
 def _location_from_message(message: str) -> LocationInput | None:
-    match = re.search(
-        r"\b(?:in|for|at)\s+(.+?)(?=\s+(?:today|tomorrow|this afternoon|tonight|this week|next week|now)\b|[?.!,]|$)",
-        message,
+    pattern = re.compile(
+        r"\b(?:in|for|at)\s+(.+?)(?=\s+(?:right now|today|tomorrow|this afternoon|this morning|this evening|tonight|this week|next week|this weekend|next weekend|the weekend|now)\b|[?.!,]|$)",
         re.IGNORECASE,
     )
-    if not match:
-        return None
-    place = match.group(1).strip()
-    if len(place) < 2 or place.lower() in NON_PLACE_PHRASES:
-        return None
-    return LocationInput(place_name=place)
+    for match in pattern.finditer(message):
+        candidate = match.group(1).strip()
+        if TIME_PREFIX_PATTERN.match(candidate):
+            nested = pattern.search(candidate)
+            if nested:
+                candidate = nested.group(1).strip()
+            else:
+                continue
+        if len(candidate) < 2 or candidate.lower() in NON_PLACE_PHRASES:
+            continue
+        return LocationInput(place_name=candidate)
+    return None
 
 
 def _classify_intent(message: str) -> Intent | None:
@@ -349,6 +397,38 @@ def _make_answer(
         return f"I couldn't find hourly precipitation details for {location_name} {period.label.lower()} in the available forecast."
 
     if weather.daily:
+        if len(weather.daily) > 1:
+            highs = [
+                row["values"].get("temperature_2m_max")
+                for row in weather.daily
+                if row["values"].get("temperature_2m_max") is not None
+            ]
+            lows = [
+                row["values"].get("temperature_2m_min")
+                for row in weather.daily
+                if row["values"].get("temperature_2m_min") is not None
+            ]
+            unit = weather.daily[0]["units"].get("temperature_2m_max", "°C")
+            first_day = weather.daily[0]["time"]
+            last_day = weather.daily[-1]["time"]
+            summary_parts: list[str] = []
+            if lows and highs:
+                summary_parts.append(
+                    f"temperatures ranging from {min(lows)}{unit} to {max(highs)}{unit}"
+                )
+            rain_days = [
+                row["time"]
+                for row in weather.daily
+                if (row["values"].get("precipitation_sum") or 0) > 0
+            ]
+            if rain_days:
+                summary_parts.append(f"precipitation expected on {len(rain_days)} day(s)")
+            detail = " with ".join(summary_parts) if summary_parts else "daily forecast data available"
+            return (
+                f"For {location_name} ({first_day} to {last_day}), "
+                f"the {len(weather.daily)}-day forecast shows {detail}. Source: Open-Meteo."
+            )
+
         record = weather.daily[0]
         values = record["values"]
         units = record["units"]

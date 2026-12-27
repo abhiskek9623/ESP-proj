@@ -192,3 +192,24 @@ def test_weather_route_validates_coordinate_ranges():
             "/api/v1/weather", params={"latitude": 91, "longitude": 77}
         )
     assert response.status_code == 422
+
+
+def test_locations_search_and_weather_return_standard_error_shape_on_provider_error():
+    async def handler(request):
+        return httpx.Response(429)
+
+    provider, provider_client = provider_for(handler)
+    with TestClient(app) as client:
+        client.app.state.open_meteo = provider
+        search_res = client.get("/api/v1/locations/search", params={"name": "Bengaluru"})
+        weather_res = client.get(
+            "/api/v1/weather", params={"latitude": 12.97, "longitude": 77.59}
+        )
+    asyncio.run(provider_client.aclose())
+
+    for res in (search_res, weather_res):
+        assert res.status_code == 429
+        body = res.json()
+        assert body["request_id"]
+        assert body["error"]["code"] == "PROVIDER_RATE_LIMITED"
+        assert body["error"]["message"]

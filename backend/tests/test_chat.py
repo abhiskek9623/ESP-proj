@@ -115,11 +115,14 @@ def test_chat_rejects_warning_requests_without_inventing_alerts():
 
 def test_chat_returns_ambiguous_location_candidates():
     geocoding = load_fixture("open_meteo_geocoding_bengaluru.json")
+    geocoding["results"][0]["population"] = 100000
     geocoding["results"].append(
         {
             **geocoding["results"][0],
             "id": 987,
-            "name": "Bengaluru Township",
+            "name": "Bengaluru",
+            "admin1": "Other State",
+            "population": 50000,
         }
     )
 
@@ -142,6 +145,42 @@ def test_chat_returns_ambiguous_location_candidates():
     assert response.status_code == 409
     assert response.json()["error"]["code"] == "LOCATION_AMBIGUOUS"
     assert len(response.json()["error"]["candidates"]) == 2
+
+
+def test_chat_autopicks_exact_match_or_5x_population_in_country():
+    geocoding = load_fixture("open_meteo_geocoding_bengaluru.json")
+    forecast = load_fixture("open_meteo_forecast_bengaluru.json")
+    geocoding["results"][0]["population"] = 8443675
+    geocoding["results"].append(
+        {
+            **geocoding["results"][0],
+            "id": 987,
+            "name": "Bengaluru",
+            "admin1": "Smaller State",
+            "population": 50000,
+        }
+    )
+
+    async def handler(request):
+        if "geocoding-api" in request.url.host:
+            return httpx.Response(200, json=geocoding)
+        return httpx.Response(200, json=forecast)
+
+    provider_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    provider = OpenMeteoProvider(provider_client)
+    with TestClient(app) as client:
+        client.app.state.open_meteo = provider
+        response = client.post(
+            "/api/v1/chat",
+            json={
+                "message": "What's the weather now?",
+                "location": {"place_name": "Bengaluru"},
+            },
+        )
+    asyncio.run(provider_client.aclose())
+
+    assert response.status_code == 200
+    assert response.json()["resolved_location"]["admin1"] == "Karnataka"
 
 
 def test_explicit_place_in_message_takes_precedence_over_selected_location():
@@ -176,6 +215,48 @@ def test_explicit_place_in_message_takes_precedence_over_selected_location():
 
 def test_afternoon_phrase_is_not_mistaken_for_a_place():
     assert _location_from_message("Should I carry an umbrella in the afternoon?") is None
+
+
+def test_place_extraction_handles_right_now_time_prefix_and_weekend():
+    assert _location_from_message("What's the weather in Bangalore right now?").place_name == "Bangalore"
+    assert _location_from_message("Will it rain at 5 pm in Mysuru?").place_name == "Mysuru"
+    assert _location_from_message("Weather for the weekend") is None
+
+
+def test_this_week_summarizes_multiple_days():
+    forecast = load_fixture("open_meteo_forecast_bengaluru.json")
+    local_today = datetime.now(ZoneInfo("Asia/Kolkata")).date()
+    forecast["daily"]["time"] = [
+        local_today.isoformat(),
+        (local_today + timedelta(days=1)).isoformat(),
+    ]
+
+    async def handler(request):
+        return httpx.Response(200, json=forecast)
+
+    provider_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    provider = OpenMeteoProvider(provider_client)
+    with TestClient(app) as client:
+        client.app.state.open_meteo = provider
+        response = client.post(
+            "/api/v1/chat",
+            json={
+                "message": "What's the weather this week?",
+                "location": {
+                    "latitude": 12.97194,
+                    "longitude": 77.59369,
+                    "place_name": "Bengaluru",
+                    "timezone": "Asia/Kolkata",
+                },
+            },
+        )
+    asyncio.run(provider_client.aclose())
+
+    assert response.status_code == 200
+    body = response.json()
+    assert "2-day forecast" in body["answer"]
+    assert local_today.isoformat() in body["answer"]
+    assert (local_today + timedelta(days=1)).isoformat() in body["answer"]
 
 
 def test_next_week_resolves_to_next_local_monday():

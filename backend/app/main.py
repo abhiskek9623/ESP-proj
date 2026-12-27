@@ -6,7 +6,7 @@ from typing import AsyncIterator
 from uuid import uuid4
 
 import httpx
-from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import FastAPI, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.httpsredirect import HTTPSRedirectMiddleware
@@ -142,9 +142,14 @@ class LocationResult(BaseModel):
     results: list[GeocodingResult]
 
 
-class ErrorResponse(BaseModel):
-    code: str
-    message: str
+def _error_response(
+    request: Request, status_code: int, code: str, message: str
+) -> JSONResponse:
+    error = ChatError(
+        request_id=request.state.request_id,
+        error=ChatErrorDetail(code=code, message=message),
+    )
+    return JSONResponse(status_code=status_code, content=error.model_dump(mode="json"))
 
 
 @app.get("/api/v1/health")
@@ -180,22 +185,22 @@ async def search_locations(
     name: str = Query(min_length=2, max_length=100),
     count: int = Query(default=10, ge=1, le=100),
     country_code: str | None = Query(default=None, min_length=2, max_length=2),
-) -> LocationResult:
+):
     provider: OpenMeteoProvider = request.app.state.open_meteo
     try:
         results = await provider.search_places(
             name, count=count, country_code=country_code
         )
     except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return _error_response(request, 422, "INVALID_REQUEST", str(exc))
     except ProviderRateLimited as exc:
-        raise HTTPException(status_code=429, detail=_error("PROVIDER_RATE_LIMITED", str(exc))) from exc
+        return _error_response(request, 429, "PROVIDER_RATE_LIMITED", str(exc))
     except ProviderTimeout as exc:
-        raise HTTPException(status_code=504, detail=_error("PROVIDER_TIMEOUT", str(exc))) from exc
+        return _error_response(request, 504, "PROVIDER_TIMEOUT", str(exc))
     except ProviderInvalidResponse as exc:
-        raise HTTPException(status_code=502, detail=_error("PROVIDER_INVALID_RESPONSE", str(exc))) from exc
+        return _error_response(request, 502, "PROVIDER_INVALID_RESPONSE", str(exc))
     except ProviderError as exc:
-        raise HTTPException(status_code=502, detail=_error("PROVIDER_UNAVAILABLE", str(exc))) from exc
+        return _error_response(request, 502, "PROVIDER_UNAVAILABLE", str(exc))
     return LocationResult(results=results)
 
 
@@ -206,7 +211,7 @@ async def get_weather(
     longitude: float = Query(ge=-180, le=180),
     timezone_name: str = Query(default="auto", alias="timezone", min_length=1, max_length=64),
     forecast_days: int = Query(default=7, ge=1, le=16),
-) -> ForecastResult:
+):
     provider: OpenMeteoProvider = request.app.state.open_meteo
     try:
         return await provider.get_forecast(
@@ -216,16 +221,12 @@ async def get_weather(
             forecast_days=forecast_days,
         )
     except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return _error_response(request, 422, "INVALID_REQUEST", str(exc))
     except ProviderRateLimited as exc:
-        raise HTTPException(status_code=429, detail=_error("PROVIDER_RATE_LIMITED", str(exc))) from exc
+        return _error_response(request, 429, "PROVIDER_RATE_LIMITED", str(exc))
     except ProviderTimeout as exc:
-        raise HTTPException(status_code=504, detail=_error("PROVIDER_TIMEOUT", str(exc))) from exc
+        return _error_response(request, 504, "PROVIDER_TIMEOUT", str(exc))
     except ProviderInvalidResponse as exc:
-        raise HTTPException(status_code=502, detail=_error("PROVIDER_INVALID_RESPONSE", str(exc))) from exc
+        return _error_response(request, 502, "PROVIDER_INVALID_RESPONSE", str(exc))
     except ProviderError as exc:
-        raise HTTPException(status_code=502, detail=_error("PROVIDER_UNAVAILABLE", str(exc))) from exc
-
-
-def _error(code: str, message: str) -> ErrorResponse:
-    return ErrorResponse(code=code, message=message)
+        return _error_response(request, 502, "PROVIDER_UNAVAILABLE", str(exc))

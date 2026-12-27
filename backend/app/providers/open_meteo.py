@@ -86,6 +86,7 @@ class GeocodingResult(BaseModel):
     country: str | None = None
     admin1: str | None = None
     admin2: str | None = None
+    population: int | None = None
 
 
 class WeatherRecord(BaseModel):
