@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import re
-from datetime import datetime, time, timedelta
-from zoneinfo import ZoneInfo
+import time as time_mod
+from datetime import date, datetime, time, timedelta
+from typing import Any
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
+from backend.app.providers.gemini import GeminiClient, GeminiError
 from backend.app.providers.open_meteo import (
     ForecastResult,
     GeocodingResult,
@@ -18,12 +21,26 @@ from backend.app.schemas.chat import (
     ChatRequest,
     ChatResponse,
     ChatServiceError,
+    ConversationItem,
     Intent,
+    LanguageCode,
     LocationInput,
     Period,
     ResolvedLocation,
     Source,
     WeatherData,
+)
+from backend.app.services.grounding import build_compact_facts, verify_numbers_grounded
+from backend.app.services.templates import (
+    GREETING_MESSAGES,
+    IMD_URL,
+    LOCATION_REQUIRED_MESSAGES,
+    OFF_TOPIC_MESSAGES,
+    RETRY_OR_SUGGESTION_MESSAGES,
+    WARNING_MESSAGES,
+    format_current_template,
+    format_daily_template,
+    format_precipitation_template,
 )
 
 
@@ -40,6 +57,10 @@ CURRENT_PATTERN = re.compile(
 )
 PERIOD_PATTERN = re.compile(
     r"\b(today|tomorrow|this afternoon|tonight|this week|next week)\b",
+    re.IGNORECASE,
+)
+GREETING_PATTERN = re.compile(
+    r"^\s*(hi|hello|hey|namaste|namaskara|vanakkam|good\s+(?:morning|afternoon|evening))\s*[!?.]*\s*$",
     re.IGNORECASE,
 )
 NON_PLACE_PHRASES = {
@@ -62,6 +83,7 @@ NON_PLACE_PHRASES = {
     "there",
 }
 TIME_PREFIX_PATTERN = re.compile(r"^\d{1,2}(?::\d{2})?\s*(?:am|pm)\b", re.IGNORECASE)
+NON_ASCII_SCRIPT_PATTERN = re.compile(r"[\u0900-\u097F\u0C80-\u0CFF\u0C00-\u0C7F]")
 
 WEATHER_CODES = {
     0: "clear sky",
@@ -94,38 +116,166 @@ WEATHER_CODES = {
     99: "thunderstorm with heavy hail",
 }
 
+CACHE_TTL_SECONDS = 600.0
+_response_cache: dict[tuple[Any, ...], tuple[float, ChatResponse]] = {}
+
+
+def clear_chat_cache() -> None:
+    _response_cache.clear()
+
 
 class ChatService:
-    def __init__(self, provider: OpenMeteoProvider) -> None:
+    def __init__(
+        self,
+        provider: OpenMeteoProvider,
+        gemini: GeminiClient | None = None,
+    ) -> None:
         self._provider = provider
+        self._gemini = gemini
 
     async def respond(
         self, request: ChatRequest, *, request_id: str | None = None
     ) -> ChatResponse:
         request_id = request_id or str(uuid4())
-        intent = _classify_intent(request.message)
-        if intent is None:
-            raise ChatServiceError(
-                422,
-                "UNSUPPORTED_REQUEST",
-                "Official weather warnings are not supported. This service provides forecasts, not alert or all-clear information.",
-            )
+        ref_tz_name = (
+            request.location.timezone
+            if request.location and request.location.timezone
+            else "Asia/Kolkata"
+        )
+        ref_tz = ZoneInfo(ref_tz_name)
+        now = datetime.now(ref_tz)
+        today_iso = now.date().isoformat()
 
-        location = _location_from_message(request.message) or request.location
-        if location is None:
-            raise ChatServiceError(
-                422,
-                "LOCATION_REQUIRED",
-                "Choose a place or share your location to get a forecast.",
-            )
+        cache_key = _build_cache_key(request, today_iso)
+        cached = _get_cached_response(cache_key)
+        if cached is not None:
+            return cached.model_copy(update={"request_id": request_id})
 
-        resolved = await self._resolve_location(location)
+        # Step 1: Understand (Gemini JSON, or fallback parser)
+        understanding = None
+        gemini_failed = False
+        if self._gemini is not None and self._gemini.is_configured:
+            try:
+                understanding = await self._gemini.understand_query(
+                    message=request.message,
+                    conversation_context=request.conversation_context,
+                    today_iso=today_iso,
+                    timezone_name=ref_tz_name,
+                    selected_place_name=request.location.place_name if request.location else None,
+                    ui_language=request.language,
+                )
+            except GeminiError:
+                gemini_failed = True
+
+        if understanding is not None:
+            language: LanguageCode = understanding.language
+            if understanding.intent == "official_warning":
+                raise ChatServiceError(
+                    422,
+                    "UNSUPPORTED_REQUEST",
+                    WARNING_MESSAGES[language],
+                )
+            if understanding.intent == "greeting":
+                res = _non_weather_response(
+                    request_id=request_id,
+                    answer=GREETING_MESSAGES[language],
+                    language=language,
+                    request=request,
+                    now=now,
+                    label="Greeting",
+                )
+                _set_cached_response(cache_key, res)
+                return res
+            if not understanding.is_weather or understanding.intent == "off_topic":
+                res = _non_weather_response(
+                    request_id=request_id,
+                    answer=OFF_TOPIC_MESSAGES[language],
+                    language=language,
+                    request=request,
+                    now=now,
+                    label="Off-topic",
+                )
+                _set_cached_response(cache_key, res)
+                return res
+
+            intent = Intent(understanding.intent)
+            location = (
+                LocationInput(place_name=understanding.place_english)
+                if understanding.place_english
+                else request.location or _location_from_context(request.conversation_context)
+            )
+            if location is None:
+                raise ChatServiceError(
+                    422,
+                    "LOCATION_REQUIRED",
+                    LOCATION_REQUIRED_MESSAGES[language],
+                )
+            resolved = await self._resolve_location(location)
+            forecast_days = _forecast_days_for_dates(
+                now.date(), understanding.start_date, understanding.end_date
+            )
+        else:
+            # Deterministic fallback path
+            language = _detect_script_language(request.message, request.language)
+            if WARNING_PATTERN.search(request.message):
+                raise ChatServiceError(
+                    422,
+                    "UNSUPPORTED_REQUEST",
+                    WARNING_MESSAGES[language],
+                )
+            if GREETING_PATTERN.match(request.message):
+                res = _non_weather_response(
+                    request_id=request_id,
+                    answer=GREETING_MESSAGES[language],
+                    language=language,
+                    request=request,
+                    now=now,
+                    label="Greeting",
+                )
+                _set_cached_response(cache_key, res)
+                return res
+
+            # If Gemini failed on non-English text and deterministic English parser cannot parse it
+            if gemini_failed and language != "en" and not _has_english_weather_keywords(request.message):
+                res = _non_weather_response(
+                    request_id=request_id,
+                    answer=RETRY_OR_SUGGESTION_MESSAGES[language],
+                    language=language,
+                    request=request,
+                    now=now,
+                    label="Retry",
+                    limitations=["Language model temporarily unavailable."],
+                )
+                return res
+
+            intent = _classify_intent(request.message)
+            if intent is None:
+                raise ChatServiceError(
+                    422,
+                    "UNSUPPORTED_REQUEST",
+                    WARNING_MESSAGES[language],
+                )
+            location = (
+                _location_from_message(request.message)
+                or request.location
+                or _location_from_context(request.conversation_context)
+            )
+            if location is None:
+                raise ChatServiceError(
+                    422,
+                    "LOCATION_REQUIRED",
+                    LOCATION_REQUIRED_MESSAGES[language],
+                )
+            resolved = await self._resolve_location(location)
+            forecast_days = 16 if "next week" in request.message.lower() else 7
+
+        # Step 2: Fetch Open-Meteo
         try:
             forecast = await self._provider.get_forecast(
                 resolved.latitude,
                 resolved.longitude,
                 timezone_name=resolved.timezone,
-                forecast_days=16 if "next week" in request.message.lower() else 7,
+                forecast_days=forecast_days,
             )
         except ProviderRateLimited as exc:
             raise ChatServiceError(429, "PROVIDER_RATE_LIMITED", str(exc)) from exc
@@ -138,16 +288,48 @@ class ChatService:
 
         timezone = ZoneInfo(forecast.timezone)
         resolved.timezone = forecast.timezone
-        period, start, end = _resolve_period(
-            request.message, timezone, datetime.now(timezone)
-        )
+        local_now = datetime.now(timezone)
+
+        if understanding is not None:
+            period, start, end = _period_from_understanding(
+                start_date_str=understanding.start_date,
+                end_date_str=understanding.end_date,
+                time_of_day=understanding.time_of_day,
+                intent=intent,
+                timezone=timezone,
+                now=local_now,
+            )
+        else:
+            period, start, end = _resolve_period(request.message, timezone, local_now)
+
         weather = _select_weather(forecast, intent, start, end, timezone)
         limitations: list[str] = []
-        answer = _make_answer(resolved, intent, period, weather, limitations)
+        facts = build_compact_facts(
+            location=resolved, intent=intent, period=period, weather=weather
+        )
 
-        return ChatResponse(
+        # Step 3 & 4: Phrase with Gemini + numeric grounding check
+        answer: str | None = None
+        if self._gemini is not None and self._gemini.is_configured and not gemini_failed:
+            try:
+                candidate_answer = await self._gemini.phrase_answer(
+                    message=request.message,
+                    language=language,
+                    facts=facts,
+                )
+                if verify_numbers_grounded(candidate_answer, facts):
+                    answer = candidate_answer
+            except GeminiError:
+                answer = None
+
+        # Step 5: Deterministic template fallback
+        if answer is None:
+            answer = _make_answer(resolved, intent, period, weather, limitations, language)
+
+        response = ChatResponse(
             request_id=request_id,
             answer=answer,
+            language=language,
             resolved_location=resolved,
             intent=intent,
             period=period,
@@ -155,6 +337,8 @@ class ChatService:
             sources=[Source(retrieved_at=forecast.retrieved_at.isoformat())],
             limitations=limitations,
         )
+        _set_cached_response(cache_key, response)
+        return response
 
     async def _resolve_location(self, location: LocationInput) -> ResolvedLocation:
         if location.latitude is not None and location.longitude is not None:
@@ -203,6 +387,174 @@ class ChatService:
             longitude=place.longitude,
             timezone=place.timezone or "auto",
         )
+
+
+def _build_cache_key(request: ChatRequest, today_iso: str) -> tuple[Any, ...]:
+    context_key = tuple((item.role, item.content) for item in request.conversation_context[-6:])
+    loc = request.location
+    place_key = (
+        (loc.place_name, round(loc.latitude, 3) if loc.latitude is not None else None, round(loc.longitude, 3) if loc.longitude is not None else None)
+        if loc
+        else None
+    )
+    return (request.message.strip().lower(), context_key, place_key, request.language, today_iso)
+
+
+def _get_cached_response(key: tuple[Any, ...]) -> ChatResponse | None:
+    entry = _response_cache.get(key)
+    if entry is None:
+        return None
+    expires_at, response = entry
+    if time_mod.monotonic() > expires_at:
+        _response_cache.pop(key, None)
+        return None
+    return response
+
+
+def _set_cached_response(key: tuple[Any, ...], response: ChatResponse) -> None:
+    _response_cache[key] = (time_mod.monotonic() + CACHE_TTL_SECONDS, response)
+
+
+def _non_weather_response(
+    *,
+    request_id: str,
+    answer: str,
+    language: LanguageCode,
+    request: ChatRequest,
+    now: datetime,
+    label: str,
+    limitations: list[str] | None = None,
+) -> ChatResponse:
+    loc = request.location
+    resolved = ResolvedLocation(
+        name=loc.place_name or "Weatherwise" if loc else "Weatherwise",
+        country=loc.country if loc else None,
+        admin1=loc.admin1 if loc else None,
+        admin2=loc.admin2 if loc else None,
+        latitude=loc.latitude if loc and loc.latitude is not None else 0.0,
+        longitude=loc.longitude if loc and loc.longitude is not None else 0.0,
+        timezone=loc.timezone if loc and loc.timezone else "UTC",
+    )
+    ts = now.replace(second=0, microsecond=0).isoformat()
+    return ChatResponse(
+        request_id=request_id,
+        answer=answer,
+        language=language,
+        resolved_location=resolved,
+        intent=Intent.GENERAL_WEATHER_SUMMARY,
+        period=Period(start=ts, end=ts, label=label),
+        weather=WeatherData(),
+        sources=[],
+        limitations=limitations or [],
+    )
+
+
+def _detect_script_language(message: str, fallback: LanguageCode) -> LanguageCode:
+    if re.search(r"[\u0900-\u097F]", message):
+        return "hi"
+    if re.search(r"[\u0C80-\u0CFF]", message):
+        return "kn"
+    if re.search(r"[\u0C00-\u0C7F]", message):
+        return "te"
+    return fallback
+
+
+def _has_english_weather_keywords(message: str) -> bool:
+    if NON_ASCII_SCRIPT_PATTERN.search(message):
+        return False
+    return bool(
+        CURRENT_PATTERN.search(message)
+        or PRECIPITATION_PATTERN.search(message)
+        or PERIOD_PATTERN.search(message)
+        or "weather" in message.lower()
+        or "forecast" in message.lower()
+        or "temperature" in message.lower()
+    )
+
+
+def _location_from_context(context: list[ConversationItem]) -> LocationInput | None:
+    for item in reversed(context):
+        if item.role == "user":
+            found = _location_from_message(item.content)
+            if found is not None:
+                return found
+    return None
+
+
+def _forecast_days_for_dates(
+    today: date, start_str: str | None, end_str: str | None
+) -> int:
+    target_end = today + timedelta(days=6)
+    for raw in (start_str, end_str):
+        if raw:
+            try:
+                parsed = date.fromisoformat(raw)
+                if parsed > target_end:
+                    target_end = parsed
+            except ValueError:
+                pass
+    delta = (target_end - today).days + 1
+    return max(7, min(16, delta))
+
+
+def _period_from_understanding(
+    *,
+    start_date_str: str | None,
+    end_date_str: str | None,
+    time_of_day: str | None,
+    intent: Intent,
+    timezone: ZoneInfo,
+    now: datetime,
+) -> tuple[Period, datetime, datetime]:
+    today = now.date()
+    try:
+        start_day = date.fromisoformat(start_date_str) if start_date_str else today
+    except ValueError:
+        start_day = today
+    if start_day < today:
+        start_day = today
+    if start_day > today + timedelta(days=15):
+        start_day = today + timedelta(days=6)
+
+    try:
+        end_day = date.fromisoformat(end_date_str) if end_date_str else start_day
+    except ValueError:
+        end_day = start_day
+    if end_day < start_day:
+        end_day = start_day
+    if end_day > today + timedelta(days=15):
+        end_day = today + timedelta(days=15)
+
+    if intent == Intent.CURRENT_WEATHER and start_day == today and time_of_day in (None, "now"):
+        start = now.replace(second=0, microsecond=0)
+        return Period(start=start.isoformat(), end=start.isoformat(), label="Current conditions"), start, start
+
+    if start_day == end_day and time_of_day == "afternoon":
+        start = datetime.combine(start_day, time(hour=12), timezone)
+        end = datetime.combine(start_day, time(hour=18), timezone)
+        label = "This afternoon" if start_day == today else f"{start_day.isoformat()} afternoon"
+    elif start_day == end_day and time_of_day == "morning":
+        start = datetime.combine(start_day, time(hour=6), timezone)
+        end = datetime.combine(start_day, time(hour=12), timezone)
+        label = "This morning" if start_day == today else f"{start_day.isoformat()} morning"
+    elif start_day == end_day and time_of_day in ("evening", "night"):
+        start = datetime.combine(start_day, time(hour=18), timezone)
+        end = datetime.combine(start_day + timedelta(days=1), time(hour=6), timezone)
+        label = "Tonight" if start_day == today else f"{start_day.isoformat()} night"
+    else:
+        start = datetime.combine(start_day, time.min, timezone)
+        end = datetime.combine(end_day + timedelta(days=1), time.min, timezone)
+        if start_day == end_day:
+            if start_day == today:
+                label = "Today"
+            elif start_day == today + timedelta(days=1):
+                label = "Tomorrow"
+            else:
+                label = start_day.isoformat()
+        else:
+            label = f"{start_day.isoformat()} to {end_day.isoformat()}"
+
+    return Period(start=start.isoformat(), end=end.isoformat(), label=label), start, end
 
 
 def _pick_geocoding_match(
@@ -311,7 +663,6 @@ def _resolve_period(
         label = "Current conditions"
         start = now.replace(second=0, microsecond=0)
         end = start
-        day = today
     period = Period(start=start.isoformat(), end=end.isoformat(), label=label)
     return period, start, end
 
@@ -353,6 +704,7 @@ def _make_answer(
     period: Period,
     weather: WeatherData,
     limitations: list[str],
+    language: LanguageCode = "en",
 ) -> str:
     location_name = location.name
     if intent == Intent.CURRENT_WEATHER:
@@ -361,20 +713,21 @@ def _make_answer(
             return f"Current conditions are unavailable for {location_name} right now."
         values = weather.current.get("values", {})
         units = weather.current.get("units", {})
-        details: list[str] = []
         temperature = values.get("temperature_2m")
-        if temperature is not None:
-            details.append(f"{temperature} {units.get('temperature_2m', '°C')}")
         code = values.get("weather_code")
-        if code is not None and int(code) in WEATHER_CODES:
-            details.append(WEATHER_CODES[int(code)])
+        condition = WEATHER_CODES.get(int(code)) if code is not None else None
         humidity = values.get("relative_humidity_2m")
-        if humidity is not None:
-            details.append(f"{humidity}% relative humidity")
-        if not details:
+        if temperature is None and condition is None and humidity is None:
             limitations.append("The provider response did not include displayable current weather values.")
             return f"Open-Meteo did not return current weather details for {location_name}."
-        return f"{location_name} is currently {', '.join(details)}. This is Open-Meteo model data."
+        return format_current_template(
+            language,
+            location_name,
+            temperature,
+            units.get("temperature_2m", "°C"),
+            condition,
+            humidity,
+        )
 
     if intent == Intent.PRECIPITATION_FORECAST:
         records = weather.hourly
@@ -389,10 +742,15 @@ def _make_answer(
             if row["values"].get("precipitation") is not None
         ]
         if probability:
-            detail = f"Open-Meteo's precipitation probability for {location_name} {period.label.lower()} ranges from {min(probability)}% to {max(probability)}%"
-            if amounts:
-                detail += f", with hourly precipitation values from {min(amounts)} to {max(amounts)} mm"
-            return detail + ". This is a model forecast, not an official warning."
+            return format_precipitation_template(
+                language,
+                location_name,
+                period.label,
+                min(probability),
+                max(probability),
+                min(amounts) if amounts else None,
+                max(amounts) if amounts else None,
+            )
         limitations.append(f"Hourly precipitation data were not available for {period.label.lower()}.")
         return f"I couldn't find hourly precipitation details for {location_name} {period.label.lower()} in the available forecast."
 
@@ -409,40 +767,42 @@ def _make_answer(
                 if row["values"].get("temperature_2m_min") is not None
             ]
             unit = weather.daily[0]["units"].get("temperature_2m_max", "°C")
-            first_day = weather.daily[0]["time"]
-            last_day = weather.daily[-1]["time"]
-            summary_parts: list[str] = []
-            if lows and highs:
-                summary_parts.append(
-                    f"temperatures ranging from {min(lows)}{unit} to {max(highs)}{unit}"
-                )
-            rain_days = [
-                row["time"]
-                for row in weather.daily
-                if (row["values"].get("precipitation_sum") or 0) > 0
-            ]
-            if rain_days:
-                summary_parts.append(f"precipitation expected on {len(rain_days)} day(s)")
-            detail = " with ".join(summary_parts) if summary_parts else "daily forecast data available"
-            return (
-                f"For {location_name} ({first_day} to {last_day}), "
-                f"the {len(weather.daily)}-day forecast shows {detail}. Source: Open-Meteo."
+            rain_days = sum(
+                1 for row in weather.daily if (row["values"].get("precipitation_sum") or 0) > 0
+            )
+            return format_daily_template(
+                language,
+                location_name,
+                len(weather.daily),
+                weather.daily[0]["time"],
+                weather.daily[-1]["time"],
+                min(lows) if lows else None,
+                max(highs) if highs else None,
+                unit,
+                rain_days,
             )
 
         record = weather.daily[0]
         values = record["values"]
         units = record["units"]
-        parts: list[str] = []
         high = values.get("temperature_2m_max")
         low = values.get("temperature_2m_min")
-        if high is not None and low is not None:
-            unit = units.get("temperature_2m_max", "°C")
-            parts.append(f"a high of {high}{unit} and a low of {low}{unit}")
         code = values.get("weather_code")
-        if code is not None and int(code) in WEATHER_CODES:
-            parts.append(WEATHER_CODES[int(code)])
-        if parts:
-            return f"For {location_name} on {record['time']}, the forecast shows {' and '.join(parts)}. Source: Open-Meteo."
+        condition = WEATHER_CODES.get(int(code)) if code is not None else None
+        if high is not None or low is not None or condition is not None:
+            return format_daily_template(
+                language,
+                location_name,
+                1,
+                record["time"],
+                record["time"],
+                low,
+                high,
+                units.get("temperature_2m_max", "°C"),
+                1 if (values.get("precipitation_sum") or 0) > 0 else 0,
+                condition,
+            )
+
     if weather.current is not None:
         values = weather.current.get("values", {})
         temperature = values.get("temperature_2m")

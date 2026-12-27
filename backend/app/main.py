@@ -5,7 +5,10 @@ import time
 from typing import AsyncIterator
 from uuid import uuid4
 
+from dotenv import load_dotenv
 import httpx
+
+load_dotenv()
 from fastapi import FastAPI, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
@@ -14,6 +17,7 @@ from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from pydantic import BaseModel
 from starlette.responses import JSONResponse
 
+from backend.app.providers.gemini import GeminiClient
 from backend.app.providers.open_meteo import (
     ForecastResult,
     GeocodingResult,
@@ -35,8 +39,12 @@ from backend.app.services.chat import ChatService
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     timeout = httpx.Timeout(connect=3.0, read=10.0, write=5.0, pool=3.0)
-    async with httpx.AsyncClient(timeout=timeout) as client:
+    gemini_timeout = httpx.Timeout(connect=3.0, read=8.0, write=5.0, pool=3.0)
+    async with httpx.AsyncClient(timeout=timeout) as client, httpx.AsyncClient(
+        timeout=gemini_timeout
+    ) as gemini_http:
         app.state.open_meteo = OpenMeteoProvider(client)
+        app.state.gemini = GeminiClient(gemini_http)
         yield
 
 
@@ -68,7 +76,9 @@ app.add_middleware(
 
 MAX_REQUEST_BYTES = int(os.getenv("WEATHER_MAX_REQUEST_BYTES", "32768"))
 RATE_LIMIT_PER_MINUTE = int(os.getenv("WEATHER_RATE_LIMIT_PER_MINUTE", "60"))
+CHAT_RATE_LIMIT_PER_MINUTE = int(os.getenv("WEATHER_CHAT_RATE_LIMIT_PER_MINUTE", "30"))
 _rate_limit_buckets: dict[str, deque[float]] = defaultdict(deque)
+_chat_rate_limit_buckets: dict[str, deque[float]] = defaultdict(deque)
 
 
 @app.middleware("http")
@@ -117,6 +127,31 @@ async def request_guards_and_headers(request: Request, call_next):
             )
         bucket.append(now)
 
+    if CHAT_RATE_LIMIT_PER_MINUTE > 0 and request.url.path in {
+        "/api/v1/chat",
+        "/api/v1/speech/stt",
+        "/api/v1/speech/tts",
+    }:
+        client_ip = request.client.host if request.client else "unknown"
+        now = time.monotonic()
+        chat_bucket = _chat_rate_limit_buckets[client_ip]
+        while chat_bucket and now - chat_bucket[0] >= 60.0:
+            chat_bucket.popleft()
+        if len(chat_bucket) >= CHAT_RATE_LIMIT_PER_MINUTE:
+            error = ChatError(
+                request_id=request_id,
+                error=ChatErrorDetail(
+                    code="RATE_LIMITED",
+                    message="Too many chat or voice requests. Please wait a moment and try again.",
+                ),
+            )
+            return JSONResponse(
+                status_code=429,
+                content=error.model_dump(mode="json"),
+                headers={"X-Request-ID": request_id, "Retry-After": "60"},
+            )
+        chat_bucket.append(now)
+
     response = await call_next(request)
     response.headers["X-Request-ID"] = request_id
     response.headers["X-Content-Type-Options"] = "nosniff"
@@ -159,7 +194,10 @@ async def health() -> dict[str, str]:
 
 @app.post("/api/v1/chat")
 async def chat(request: Request, body: ChatRequest):
-    service = ChatService(request.app.state.open_meteo)
+    service = ChatService(
+        request.app.state.open_meteo,
+        getattr(request.app.state, "gemini", None),
+    )
     try:
         response = await service.respond(
             body, request_id=request.state.request_id

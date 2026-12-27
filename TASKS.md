@@ -11,7 +11,7 @@
 **Done when:** each bug has a test and all checks pass.
 
 ## Phase 2: LLM
-Build the answer flow in TECH.md.
+- [x] Build the answer flow in TECH.md.
 **Done when:** `backend/tests/questions.json` has 40 questions (10 per language) with expected intent, place and date; tests cover invented numbers, off-topic, follow-ups and Gemini failure. Add a script that runs the 40 against the real API and prints the score (target 36+).
 
 ## Phase 3: Voice
