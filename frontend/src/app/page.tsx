@@ -1,9 +1,13 @@
 "use client";
 
-import { FormEvent, useEffect, useRef, useState } from "react";
+import { FormEvent, useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
+import { MicButton } from "@/components/MicButton";
+import { useRecorder } from "@/hooks/useRecorder";
+import { useSpeech } from "@/hooks/useSpeech";
 import {
   ChatResponse,
+  LanguageCode,
   LocationCandidate,
   SelectedLocation,
   WeatherApiError,
@@ -59,10 +63,24 @@ export default function Home() {
   const [sending, setSending] = useState(false);
   const [chatError, setChatError] = useState("");
   const [geolocating, setGeolocating] = useState(false);
+  const [autoSpeak, setAutoSpeak] = useState(false);
+  const language: LanguageCode = "en";
   const transcriptEnd = useRef<HTMLDivElement>(null);
   const messageInput = useRef<HTMLTextAreaElement>(null);
   const placeInput = useRef<HTMLInputElement>(null);
   const placeResultsList = useRef<HTMLUListElement>(null);
+
+  const handleTranscript = useCallback((text: string) => {
+    setDraft((prev) => (prev.trim() ? `${prev.trim()} ${text}` : text));
+    setChatError("");
+    messageInput.current?.focus();
+  }, []);
+
+  const { recording, transcribing, micError, toggleRecording } = useRecorder(
+    language,
+    handleTranscript,
+  );
+  const { speakingId, speechError, speak } = useSpeech();
 
   useEffect(() => {
     const query = placeQuery.trim();
@@ -163,7 +181,10 @@ export default function Home() {
     event?.preventDefault();
     const message = draft.trim();
     if (!message || sending) return;
-    if (!selectedLocation) {
+    const hasPlaceInMessage =
+      /\b(?:in|for|at)\s+[A-Za-z]{2,}/i.test(message) ||
+      /[\u0900-\u097F\u0C80-\u0CFF\u0C00-\u0C7F]/.test(message);
+    if (!selectedLocation && !hasPlaceInMessage) {
       setChatError("Choose a place or use your current location first.");
       return;
     }
@@ -182,7 +203,7 @@ export default function Home() {
     setSending(true);
 
     try {
-      const response = await sendChat(message, selectedLocation, context);
+      const response = await sendChat(message, selectedLocation, context, language);
       setMessages((current) => [
         ...current,
         {
@@ -192,6 +213,9 @@ export default function Home() {
           response,
         },
       ]);
+      if (autoSpeak) {
+        void speak(response.request_id, response.answer, response.language ?? language);
+      }
     } catch (error) {
       if (error instanceof WeatherApiError && error.candidates.length > 0) {
         setPlaces(error.candidates);
@@ -276,6 +300,14 @@ export default function Home() {
               <div className="section-kicker">YOUR WEATHER ASSISTANT</div>
               <h2 id="chat-heading">What would you like to know?</h2>
             </div>
+            <button
+              type="button"
+              className={`autospeak-toggle${autoSpeak ? " is-active" : ""}`}
+              aria-pressed={autoSpeak}
+              onClick={() => setAutoSpeak((prev) => !prev)}
+            >
+              {autoSpeak ? "Auto-speak: On" : "Auto-speak: Off"}
+            </button>
             <span className="status-badge">
               <span className="status-dot" />
               READY WHEN YOU ARE
@@ -335,6 +367,24 @@ export default function Home() {
                         <div className="message-source">
                           <span className="provider-dot" />
                           Open-Meteo · {message.response.period.label}
+                          <button
+                            type="button"
+                            className="speaker-button"
+                            onClick={() =>
+                              void speak(
+                                message.id,
+                                message.content,
+                                message.response?.language ?? language,
+                              )
+                            }
+                            aria-label={
+                              speakingId === message.id
+                                ? "Stop speaking"
+                                : "Listen to answer"
+                            }
+                          >
+                            {speakingId === message.id ? "Stop" : "Listen"}
+                          </button>
                           {message.response.limitations.length > 0 && (
                             <span className="message-limitation">
                               {message.response.limitations.join(" ")}
@@ -357,10 +407,10 @@ export default function Home() {
             )}
           </div>
 
-          {chatError && (
+          {(chatError || micError || speechError) && (
             <div className="inline-error" role="alert">
               <span aria-hidden="true">!</span>
-              {chatError}
+              {chatError || micError || speechError}
             </div>
           )}
 
@@ -382,6 +432,18 @@ export default function Home() {
               placeholder="Ask about today, rain, or the week ahead..."
               rows={1}
               maxLength={1000}
+            />
+            <MicButton
+              recording={recording}
+              transcribing={transcribing}
+              onClick={toggleRecording}
+              label={
+                recording
+                  ? "Stop recording"
+                  : transcribing
+                    ? "Transcribing voice..."
+                    : "Record voice question"
+              }
             />
             <button
               className="send-button"

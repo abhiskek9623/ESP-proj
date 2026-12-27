@@ -15,7 +15,7 @@
 **Done when:** `backend/tests/questions.json` has 40 questions (10 per language) with expected intent, place and date; tests cover invented numbers, off-topic, follow-ups and Gemini failure. Add a script that runs the 40 against the real API and prints the score (target 36+).
 
 ## Phase 3: Voice
-STT and TTS endpoints, mic and speaker buttons, fallbacks.
+- [x] STT and TTS endpoints, mic and speaker buttons, fallbacks.
 **Done when:** works in all 4 languages; denied mic, long audio and Sarvam failure show clear messages.
 
 ## Phase 4: Frontend

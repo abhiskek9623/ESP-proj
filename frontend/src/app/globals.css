@@ -1227,3 +1227,43 @@ a:focus-visible {
     min-height: 36px;
   }
 }
+
+.mic-button {
+  width: 38px;
+  height: 38px;
+  display: grid;
+  place-items: center;
+  flex: 0 0 auto;
+  border: 1px solid #dbe5df;
+  border-radius: 12px;
+  background: #f5f9f6;
+  color: var(--deep-green);
+}
+
+.mic-button svg {
+  width: 18px;
+  height: 18px;
+}
+
+.mic-button.is-recording {
+  border-color: #d9534f;
+  background: #fdecec;
+  color: #b52b27;
+}
+
+.speaker-button,
+.autospeak-toggle {
+  margin-left: 8px;
+  padding: 4px 9px;
+  border: 1px solid #dbe5df;
+  border-radius: 999px;
+  background: #f5f9f6;
+  color: var(--deep-green);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.autospeak-toggle.is-active {
+  border-color: var(--green);
+  background: var(--mint);
+}
