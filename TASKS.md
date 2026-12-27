@@ -19,7 +19,7 @@
 **Done when:** works in all 4 languages; denied mic, long audio and Sarvam failure show clear messages.
 
 ## Phase 4: Frontend
-Implement the Frontend section of PRD.md.
+- [x] Implement the Frontend section of PRD.md.
 **Done when:** correct at 360, 768 and 1280px, light and dark, all 4 languages.
 
 ## Phase 5: Release
